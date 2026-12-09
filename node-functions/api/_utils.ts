@@ -1,7 +1,7 @@
 import crypto from 'node:crypto'
 
 // ============================================================
-// 认证 token（HMAC-SHA256，己素 SSO 换发）
+// 认证 token（HMAC-SHA256，NotePro SSO 换发）
 // payload: { uid, name, avatar, role, exp, nonce }
 // ============================================================
 
@@ -43,9 +43,9 @@ export function verifyAuthToken(token: string): AuthPayload | null {
     if (sigBuf.length !== expected.length || !crypto.timingSafeEqual(sigBuf, expected)) return null
     const data = JSON.parse(Buffer.from(payload, 'base64url').toString()) as AuthPayload
     if (typeof data.exp !== 'number' || data.exp <= Date.now()) return null
-    // uid：己素 SSO 是字符串 id；旧 NotePro token 是数字 id，过渡期两者都认
+    // uid：NotePro SSO 是字符串 id；旧 NotePro token 是数字 id，过渡期两者都认
     if (typeof data.uid !== 'string' && typeof data.uid !== 'number') return null
-    // 图床仅限己素 SSO 管理员：非管理员（含旧版无 role 的 token）一律拒绝
+    // 图床仅限管理员：非管理员（含旧版无 role 的 token）一律拒绝
     if (data.role !== 'admin') return null
     return data
   } catch {
@@ -80,44 +80,44 @@ export function verifySsoState(state: string): { ok: boolean; remember: boolean 
   }
 }
 
-/** 规范化己素 SSO 地址：修常见手误（https// 缺冒号），必须 http(s) 开头 */
+/** 规范化 NotePro 地址：修常见手误（https// 缺冒号），必须 http(s) 开头 */
 export function normalizeSsoUrl(raw: string): string {
   let u = (raw || '').trim().replace(/\/+$/, '')
   // 修手误：https//host 或 http//host → https://host
   u = u.replace(/^https\/\//i, 'https://').replace(/^http\/\//i, 'http://')
-  if (!/^https?:\/\//i.test(u)) throw new Error('SSO_URL 格式不正确，应为 https:// 开头的完整地址')
+  if (!/^https?:\/\//i.test(u)) throw new Error('NOTE_PRO_URL 格式不正确，应为 https:// 开头的完整地址')
   return u
 }
 
-/** 己素 SSO 配置：地址 + 接入方 client_id / client_secret */
-export function ssoCfg(): { url: string; clientId: string; clientSecret: string } {
-  const url = normalizeSsoUrl(process.env.SSO_URL || '')
-  const clientId = (process.env.SSO_CLIENT_ID || '').trim()
-  const clientSecret = (process.env.SSO_CLIENT_SECRET || '').trim()
-  if (!url || !clientId || !clientSecret) throw new Error('未配置 SSO_URL 或 SSO_CLIENT_ID 或 SSO_CLIENT_SECRET')
-  return { url, clientId, clientSecret }
+/** NotePro SSO 配置：地址 + 共享密钥 */
+export function noteProCfg(): { url: string; secret: string } {
+  const url = normalizeSsoUrl(process.env.NOTE_PRO_URL || 'https://jisu.cn')
+  const secret = (process.env.NOTE_PRO_SSO_SECRET || '').trim()
+  if (!secret) throw new Error('未配置 NOTE_PRO_SSO_SECRET')
+  return { url, secret }
 }
 
-/** 用一次性授权码向己素 SSO 换身份：/api/token 换 access_token → /api/me 取用户（含 role） */
-export async function verifySsoCode(code: string, redirectUri: string): Promise<{ id: string; username: string; nickname: string; role: string }> {
-  const { url, clientId, clientSecret } = ssoCfg()
-  const tokenRes = await fetch(`${url}/api/token`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ grant_type: 'authorization_code', client_id: clientId, client_secret: clientSecret, code, redirect_uri: redirectUri }),
-    signal: AbortSignal.timeout(15000),
-  })
-  const tokenData = (await tokenRes.json().catch(() => ({}))) as { access_token?: string; error?: { code?: string; message?: string } }
-  const accessToken = tokenData.access_token
-  if (!accessToken) throw new Error(tokenData.error?.message || '己素 SSO 换 token 失败')
-  const meRes = await fetch(`${url}/api/me`, {
-    headers: { Authorization: `Bearer ${accessToken}` },
-    signal: AbortSignal.timeout(15000),
-  })
-  const meData = (await meRes.json().catch(() => ({}))) as { user?: { id: string; nickname: string; avatar?: string; role?: string }; error?: { message?: string } }
-  const u = meData.user
-  if (!u || typeof u.id !== 'string') throw new Error(meData.error?.message || '己素 SSO 取用户信息失败')
-  return { id: u.id, username: u.nickname || `user-${u.id}`, nickname: u.nickname || `user-${u.id}`, role: u.role || '' }
+/** 用一次性授权码向 NotePro 验码：POST /api/sso/verify，取用户（含 role） */
+export async function verifyNoteProSsoCode(code: string): Promise<{ id: string; username: string; nickname: string; role: string }> {
+  const { url, secret } = noteProCfg()
+  let res: Response
+  try {
+    res = await fetch(`${url}/api/sso/verify`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ code, secret }),
+      signal: AbortSignal.timeout(15000),
+    })
+  } catch (e) {
+    throw new Error(`连接 NotePro 失败：${(e as Error).message}`)
+  }
+  const data = (await res.json().catch(() => ({}))) as { user?: { id?: number | string; username?: string; nickname?: string; role?: string }; error?: string; message?: string }
+  const u = data.user
+  if (!u) throw new Error(data.error || data.message || 'NotePro 验码失败')
+  if (!u.role) throw new Error('NotePro 返回的用户信息缺少 role')
+  const id = String(u.id)
+  const name = u.nickname || u.username || `user-${id}`
+  return { id, username: u.username || name, nickname: name, role: u.role }
 }
 
 // ============================================================
@@ -318,7 +318,7 @@ export const UPLOAD_RATE_LIMIT = (() => {
 
 export function isSsoConfigured(): boolean {
   try {
-    ssoCfg()
+    noteProCfg()
     return true
   } catch {
     return false
