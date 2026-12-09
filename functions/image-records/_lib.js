@@ -73,6 +73,32 @@ async function isAuthorized(request, env) {
   return verifyAuthToken(token, env)
 }
 
+// ===== 服务端 token（IMGBED_SERVICE_TOKEN）：NotePro 服务端调用图床用 =====
+// 与 node-functions/api/_middleware.ts 同规则：constant-time 比对；
+// 仅放行画廊记录写操作（POST/PUT/DELETE），调用方（index.js）再按方法 + 查询参数收紧
+
+function getServiceToken(env) {
+  return (env?.IMGBED_SERVICE_TOKEN || '').trim()
+}
+
+// constant-time 字符串比较（与 verifyAuthToken 同一套异或累加写法）
+function timingSafeEqualStr(a, b) {
+  if (typeof a !== 'string' || typeof b !== 'string') return false
+  if (a.length !== b.length) return false
+  let diff = 0
+  for (let i = 0; i < a.length; i++) diff |= a.charCodeAt(i) ^ b.charCodeAt(i)
+  return diff === 0
+}
+
+function isServiceToken(request, env) {
+  const secret = getServiceToken(env)
+  if (!secret) return false
+  const auth = request.headers.get('authorization') || ''
+  const token = auth.startsWith('Bearer ') ? auth.slice(7) : ''
+  if (!token) return false
+  return timingSafeEqualStr(token, secret)
+}
+
 // 简单的速率限制（内存版，多实例/边缘运行时下为尽力而为的防护，与 node-functions 侧同策略）
 const rateLimitMap = new Map()
 
@@ -721,6 +747,7 @@ export {
   json,
   verifyAuthToken,
   isAuthorized,
+  isServiceToken,
   isRateLimited,
   getClientIp,
   safeIdOf,

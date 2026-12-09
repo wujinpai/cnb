@@ -43,6 +43,7 @@ for (const key of ['CNB_REPO', 'CNB_TOKEN', 'AUTH_SECRET']) {
   if (!process.env[key]) console.error(`[Config] 缺少环境变量 ${key}：相关功能不可用，请在 EdgeOne 控制台补齐后重新部署`)
 }
 if (!process.env.BASE_IMG_URL) console.error('[Config] 缺少环境变量 BASE_IMG_URL：上传返回的链接域名将为空')
+if (!process.env.IMGBED_SERVICE_TOKEN) console.error('[Config] 未配置 IMGBED_SERVICE_TOKEN：NotePro 服务端调用与一次性上传 token 不可用')
 if (!isSsoConfigured()) console.error('[Config] 未配置 SSO_URL / SSO_CLIENT_ID / SSO_CLIENT_SECRET：登录不可用')
 
 const baseUrl = () => {
@@ -132,6 +133,47 @@ app.post('/auth/logout', (_req, res) => {
 // 上传
 // ============================================================
 
+// ---------- /api/upload 跨域（NotePro 浏览器直传，源站 jisu.cn）----------
+// 固定放行 https://jisu.cn；CORS_ORIGINS（逗号分隔）可追加放行其他源。
+// 预检请求直接 204，不经过鉴权；实际请求也由本中间件补 Access-Control-Allow-Origin
+// （回显白名单 Origin，便于带 Authorization 请求头的跨域请求）。
+const UPLOAD_CORS_DEFAULT_ORIGIN = 'https://jisu.cn'
+
+function allowedUploadOrigins(): string[] {
+  const extra = (process.env.CORS_ORIGINS || '')
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean)
+  return [...new Set([UPLOAD_CORS_DEFAULT_ORIGIN, ...extra])]
+}
+
+function uploadCors(req: any, res: any, next: any) {
+  const origin = req.headers.origin
+  const allowed = typeof origin === 'string' && allowedUploadOrigins().includes(origin)
+  if (allowed) {
+    res.setHeader('Access-Control-Allow-Origin', origin)
+    res.setHeader('Vary', 'Origin')
+  }
+  if (req.method === 'OPTIONS') {
+    if (allowed) {
+      res.setHeader('Access-Control-Allow-Methods', 'POST, OPTIONS')
+      res.setHeader('Access-Control-Allow-Headers', 'Authorization, Content-Type')
+      res.setHeader('Access-Control-Max-Age', '86400')
+    }
+    return res.status(204).end()
+  }
+  next()
+}
+
+// 服务端 token 绕过上传限流（NotePro 服务端批量传）；一次性 token 与管理员仍按 IP 限流。
+// 注意顺序：先鉴权（authMiddleware 打上 authKind），再按 authKind 决定是否限流。
+function uploadRateLimiter(req: any, res: any, next: any) {
+  if (req.authKind === 'service') return next()
+  return rateLimiter(UPLOAD_RATE_LIMIT, 60000)(req, res, next)
+}
+
+app.use('/upload', uploadCors)
+
 const upload = multer({
   limits: {
     fileSize: Math.max(MAX_UPLOAD_MB, MAX_VIDEO_MB) * 1024 * 1024,
@@ -145,8 +187,8 @@ const upload = multer({
 
 app.post(
   '/upload',
-  rateLimiter(UPLOAD_RATE_LIMIT, 60000),
   authMiddleware,
+  uploadRateLimiter,
   upload.fields([
     { name: 'file', maxCount: 1 },
     { name: 'thumbnail', maxCount: 1 },

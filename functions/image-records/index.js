@@ -4,6 +4,7 @@
 import {
   json,
   isAuthorized,
+  isServiceToken,
   isRateLimited,
   getClientIp,
   safeIdOf,
@@ -115,8 +116,21 @@ export async function onRequest({ request, env }) {
     }
 
     // ===== 以下均需登录 =====
-    if (!(await isAuthorized(request, env))) {
+    // admin token（己素 SSO 换发）全量放行；服务端 token 仅放行画廊记录写操作
+    // （POST/PUT/DELETE，且不含 share-create / site-settings 分支）；读与分享/设置一律拒绝
+    const isAdmin = await isAuthorized(request, env)
+    const isService = !isAdmin && isServiceToken(request, env)
+    if (!isAdmin && !isService) {
       return json(401, '未登录', null, 401)
+    }
+    if (isService) {
+      const isRecordWrite =
+        (request.method === 'POST' || request.method === 'PUT' || request.method === 'DELETE') &&
+        url.searchParams.get('share-create') !== '1' &&
+        url.searchParams.get('site-settings') !== '1'
+      if (!isRecordWrite) {
+        return json(401, '服务端 token 无权访问该接口', null, 401)
+      }
     }
 
     const ip = getClientIp(request)
